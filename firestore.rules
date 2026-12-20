@@ -1,0 +1,332 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable helper primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function getMembership(pharmacyId) {
+      let docPath = /databases/$(database)/documents/memberships/$(pharmacyId + '_' + request.auth.uid);
+      return exists(docPath) ? get(docPath).data : null;
+    }
+
+    function activeRole(pharmacyId) {
+      let m = getMembership(pharmacyId);
+      return (m != null && m.status == 'active') ? m.role : null;
+    }
+
+    function isMember(pharmacyId) {
+      return isSignedIn() && activeRole(pharmacyId) != null;
+    }
+
+    function isOwner(pharmacyId) {
+      return isSignedIn() && activeRole(pharmacyId) == 'owner';
+    }
+
+    function isOwnerOrPharmacist(pharmacyId) {
+      return isSignedIn() && activeRole(pharmacyId) in ['owner', 'pharmacist'];
+    }
+
+    function isValidDosageForm(form) {
+      return form is string && form in ['tablet', 'capsule', 'syrup', 'injection', 'cream', 'drops', 'other'];
+    }
+
+    function isValidUserMedicine(data) {
+      return data.keys().hasAll([
+          'userId',
+          'medicineName',
+          'genericSalt',
+          'strength',
+          'dosageForm',
+          'manufacturer',
+          'barcode',
+          'batchNumber',
+          'expiryDate',
+          'quantity',
+          'dosageInstructions',
+          'addedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'pharmacyId',
+          'medicineName',
+          'genericSalt',
+          'strength',
+          'dosageForm',
+          'manufacturer',
+          'barcode',
+          'batchNumber',
+          'expiryDate',
+          'quantity',
+          'dosageInstructions',
+          'mrp',
+          'matchSource',
+          'catalogId',
+          'addedAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && (!('pharmacyId' in data) || (data.pharmacyId is string && data.pharmacyId.size() <= 128))
+        && data.medicineName is string && data.medicineName.size() >= 1 && data.medicineName.size() <= 160
+        && data.genericSalt is string && data.genericSalt.size() <= 240
+        && data.strength is string && data.strength.size() <= 80
+        && isValidDosageForm(data.dosageForm)
+        && data.manufacturer is string && data.manufacturer.size() <= 160
+        && data.barcode is string && data.barcode.size() <= 64
+        && data.batchNumber is string && data.batchNumber.size() <= 64
+        && data.expiryDate is string && data.expiryDate.size() <= 20
+        && (data.quantity is int || data.quantity is number) && data.quantity >= 0 && data.quantity <= 1000000
+        && data.dosageInstructions is string && data.dosageInstructions.size() <= 400
+        && (!('mrp' in data) || data.mrp == null || ((data.mrp is number || data.mrp is int) && data.mrp >= 0 && data.mrp <= 1000000))
+        && (!('matchSource' in data) || (data.matchSource is string && data.matchSource.size() <= 80))
+        && (!('catalogId' in data) || data.catalogId == null || (data.catalogId is string && data.catalogId.size() <= 128))
+        && data.addedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Boot connection check
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Admins collection (read own marker only, no client writes)
+    match /admins/{userId} {
+      allow get: if isSignedIn() && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
+    // Deprecated legacy catalog locked down (authoritative catalogue is server-mediated medicineCatalogue)
+    match /medicine_catalog/{catalogId} {
+      allow read, write: if false;
+    }
+
+    // User Saved Medicines Cabinet (strictly isolated per authenticated user)
+    match /user_medicines/{medicineId} {
+      allow get: if isSignedIn() && isValidId(medicineId) && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(medicineId)
+        && isValidUserMedicine(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().addedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(medicineId)
+        && isValidUserMedicine(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().addedAt == existing().addedAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'medicineName',
+          'genericSalt',
+          'strength',
+          'dosageForm',
+          'manufacturer',
+          'barcode',
+          'batchNumber',
+          'expiryDate',
+          'quantity',
+          'dosageInstructions',
+          'mrp',
+          'matchSource',
+          'catalogId',
+          'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(medicineId) && existing().userId == request.auth.uid;
+    }
+
+    // Existing Pharmacy Tenant Collections (preserved intact)
+    match /pharmacies/{pharmacyId} {
+      allow read: if isMember(pharmacyId);
+      allow write: if false;
+
+      match /summary/{summaryId} {
+        allow read: if isMember(pharmacyId);
+        allow write: if false;
+      }
+    }
+
+    match /memberships/{membershipId} {
+      allow get: if isValidId(membershipId) && isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isOwner(resource.data.pharmacyId)
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isOwner(resource.data.pharmacyId)
+      );
+      allow write: if false;
+    }
+
+    match /invitations/{invitationId} {
+      allow read: if isSignedIn() && isOwner(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /products/{productId} {
+      allow read: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /productBarcodes/{barcodeDocId} {
+      allow read: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /batches/{batchId} {
+      allow read: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /purchases/{purchaseId} {
+      allow get: if isValidId(purchaseId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /sales/{saleId} {
+      allow read: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /stockMovements/{movementId} {
+      allow read: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /inventoryAdjustments/{adjustmentId} {
+      allow get: if isValidId(adjustmentId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /stockTransfers/{transferId} {
+      allow get: if isValidId(transferId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isSignedIn() && isOwner(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /branches/{branchId} {
+      allow get: if isValidId(branchId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /customerLedger/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /heldBills/{billId} {
+      allow get: if isValidId(billId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /suppliers/{supplierId} {
+      allow get: if isValidId(supplierId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /supplierLedger/{entryId} {
+      allow get: if isValidId(entryId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /customerPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /supplierPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /returns/{returnId} {
+      allow get: if isValidId(returnId) && isSignedIn() && isMember(resource.data.pharmacyId);
+      allow list: if isSignedIn() && isMember(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /settings/{pharmacyId} {
+      allow get: if isValidId(pharmacyId) && isSignedIn() && isMember(pharmacyId);
+      allow list, write: if false;
+    }
+
+    match /operatingExpenses/{expenseId} {
+      allow get: if isValidId(expenseId) && isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow list: if isOwnerOrPharmacist(resource.data.pharmacyId);
+      allow write: if false;
+    }
+
+    match /barcodeCache/{barcode} {
+      allow read, write: if false;
+    }
+
+    match /aiUsage/{usageId} {
+      allow read, write: if false;
+    }
+
+    match /rateLimits/{limitKey} {
+      allow read, write: if false;
+    }
+
+    match /shareTokens/{token} {
+      allow read, write: if false;
+    }
+
+    match /medicineCatalogue/{catalogueId} {
+      allow read, write: if false;
+    }
+
+    match /idempotencyKeys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /pharmacyCatalogueLinks/{linkId} {
+      allow read, write: if false;
+    }
+
+    match /_diagnostics/{docId} {
+      allow read, write: if false;
+    }
+  }
+}
